@@ -15,6 +15,7 @@ Everything here is best-effort and lazy: nothing is spawned until a live operati
 it. Linux never touches this module.
 
 Discovery / overrides (env):
+  DBUS_SESSION_BUS_ADDRESS  Windows: attach to an existing external session only
   INKSCAPE_MCP_DBUS_DAEMON   full path to the dbus-daemon binary
   INKSCAPE_MCP_GDBUS         full path to gdbus
   INKS_INKSCAPE_BIN / INKSCAPE_BIN   Inkscape executable (already used elsewhere)
@@ -174,19 +175,52 @@ def _write_macos_bus_config() -> Path:
     return MACOS_BUS_CONFIG
 
 
+def external_session() -> bool:
+    return is_windows() and "DBUS_SESSION_BUS_ADDRESS" in os.environ
+
+
+def normalize_address(address: str) -> str:
+    """Accept one explicit endpoint only. Never let GLib autolaunch a bus."""
+    if not re.fullmatch(r"(?:unix|tcp|nonce-tcp):[a-z_]+=[^,\s;=]+(?:,[a-z_]+=[^,\s;=]+)*", address):
+        raise BusError("invalid D-Bus endpoint")
+    transport, options = address.split(":", 1)
+    parts = options.split(",")
+    fields = dict(part.split("=", 1) for part in parts)
+    if len(fields) != len(parts):
+        raise BusError("duplicate D-Bus address fields")
+    if is_windows() and transport in ("tcp", "nonce-tcp") and fields.get("family") == "ipv4":
+        parts = ["host=127.0.0.1" if part == "host=localhost" else part for part in parts]
+    return transport + ":" + ",".join(parts)
+
+
+def existing_address() -> str | None:
+    """Read the selected endpoint without starting processes or changing state."""
+    if external_session():
+        try:
+            return normalize_address(os.environ["DBUS_SESSION_BUS_ADDRESS"].strip())
+        except BusError as exc:
+            raise BusError(f"Invalid DBUS_SESSION_BUS_ADDRESS: {exc}") from exc
+    if not ADDRESS_FILE.exists():
+        return None
+    try:
+        return normalize_address(ADDRESS_FILE.read_text(encoding="utf-8").strip())
+    except (BusError, UnicodeError):
+        return None
+
+
 def ensure_bus(gdbus_path: str | None = None) -> str:
     """Return a reachable session-bus address, reusing or starting a dbus-daemon.
 
     The address is cached in ``ADDRESS_FILE`` so repeated MCP-server starts reuse one
     daemon instead of leaking a new one each time.
     """
+    address = existing_address()
+    if address and _bus_reachable(gdbus_path, address):
+        return address
+    if external_session():
+        raise BusError(f"DBUS_SESSION_BUS_ADDRESS is unreachable: {address}. No other session was selected.")
+
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-
-    if ADDRESS_FILE.exists():
-        cached = ADDRESS_FILE.read_text(encoding="utf-8").strip()
-        if cached and _bus_reachable(gdbus_path, cached):
-            return cached
-
     daemon = find_dbus_daemon()
     if not daemon:
         hint = (
@@ -204,33 +238,43 @@ def ensure_bus(gdbus_path: str | None = None) -> str:
         argv = [daemon, "--config-file", str(_write_macos_bus_config()), "--print-address", "--nofork"]
         popen_kwargs: dict = {"start_new_session": True}
     else:
-        argv = [daemon, "--session", "--print-address", "--nofork"]
+        # MSYS2 session.conf defaults to autolaunch, which conflicts with other sessions.
+        argv = [daemon, "--session", "--address=tcp:host=127.0.0.1,port=0,family=ipv4", "--print-address", "--nofork"]
         popen_kwargs = {"creationflags": _DETACHED}
 
     # dbus-daemon prints the address to stdout once, then keeps serving. Redirect to a
     # file and start detached so it outlives this process.
-    with addr_out.open("w", encoding="utf-8") as fh:
-        subprocess.Popen(  # noqa: S603 — fixed daemon path
+    err_out = STATE_DIR / "dbus_daemon.stderr"
+    with addr_out.open("w", encoding="utf-8") as fh, err_out.open("w", encoding="utf-8") as err:
+        proc = subprocess.Popen(  # noqa: S603 — fixed daemon path
             argv,
             stdout=fh,
-            stderr=subprocess.DEVNULL,
+            stderr=err,
             stdin=subprocess.DEVNULL,
             close_fds=True,
             **popen_kwargs,
         )
 
     deadline = time.monotonic() + _BUS_PRINT_TIMEOUT_S
-    address = ""
-    while time.monotonic() < deadline:
-        if addr_out.exists():
-            text = addr_out.read_text(encoding="utf-8").strip()
-            line = text.splitlines()[0].strip() if text else ""
-            if line and "guid=" in line:
-                address = line
-                break
-        time.sleep(_POLL_INTERVAL_S)
-    if not address:
-        raise BusError("dbus-daemon did not print a bus address in time")
+    try:
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                raise BusError(f"dbus-daemon exited with code {proc.returncode}")
+            lines = addr_out.read_text(encoding="utf-8").splitlines()
+            if lines and "guid=" in lines[0]:
+                address = normalize_address(lines[0].strip())
+                if _bus_reachable(gdbus_path, address):
+                    break
+            time.sleep(_POLL_INTERVAL_S)
+        else:
+            raise BusError("dbus-daemon did not provide a reachable address in time")
+    except (BusError, OSError, UnicodeError) as exc:
+        # Only the unpublished child of this call can be retired here.
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=5)
+        detail = err_out.read_text(encoding="utf-8", errors="replace").strip()[-1000:]
+        raise BusError(f"{exc}: {detail}" if detail else str(exc)) from exc
 
     ADDRESS_FILE.write_text(address, encoding="utf-8")
     log.info("Started dbus-daemon session bus at %s", address)
@@ -466,6 +510,8 @@ def ensure_inkscape(
     if _inkscape_registered(gdbus_path, address):
         return True
 
+    if external_session():
+        raise BusError("No Inkscape document on DBUS_SESSION_BUS_ADDRESS. Start Inkscape on that external bus.")
     if not inkscape_executable or not Path(inkscape_executable).exists():
         raise BusError(f"Inkscape executable not found: {inkscape_executable!r}")
 
