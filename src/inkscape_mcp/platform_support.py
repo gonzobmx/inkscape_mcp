@@ -196,6 +196,13 @@ def bundled_python(inkscape_binary: str | None = None) -> str | None:
     therefore uses the MCP interpreter instead (see
     ``extension_interpreter`` and ``set_inkscape_python_preference``).
     """
+    if is_windows():
+        binary = inkscape_binary or resolve_inkscape_binary()
+        if binary:
+            candidate = Path(binary).with_name("python.exe")
+            if candidate.is_file():
+                return str(candidate)
+        return None
     if not is_macos():
         return None
 
