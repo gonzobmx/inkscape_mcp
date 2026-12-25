@@ -45,6 +45,7 @@ class GDBusInkscapeDBus:
     def __init__(self, gdbus_path: str, bus_address: str) -> None:
         self._gdbus = gdbus_path
         self._address = bus_address
+        self._destination = BUS_NAME
 
     # ---- low-level gdbus invocation -------------------------------------------------
 
@@ -82,7 +83,7 @@ class GDBusInkscapeDBus:
                 "--address",
                 self._address,
                 "--dest",
-                BUS_NAME,
+                self._destination,
                 "--object-path",
                 object_path,
                 "--method",
@@ -92,7 +93,9 @@ class GDBusInkscapeDBus:
         )
 
     def _introspect(self, object_path: str) -> str:
-        return self._run(["introspect", "--address", self._address, "--dest", BUS_NAME, "--object-path", object_path])
+        return self._run(
+            ["introspect", "--address", self._address, "--dest", self._destination, "--object-path", object_path]
+        )
 
     # ---- scope helpers --------------------------------------------------------------
 
@@ -105,17 +108,43 @@ class GDBusInkscapeDBus:
 
     # ---- public surface (mirrors InkscapeDBus) --------------------------------------
 
-    def is_available(self) -> bool:
-        """True if the bus is reachable AND Inkscape has registered on it.
+    def bind_existing_owner(self) -> bool:
+        """Resolve the current unique name without activating a service.
 
-        Peer.Ping is addressed to the Inkscape name itself, so it only succeeds when
-        Inkscape is actually registered (the bus daemon does not own that name).
+        Subsequent read-only calls cannot activate a replacement if the GUI exits.
+        A missing owner is distinct from a failed daemon connection.
         """
         try:
-            self._call(APP_PATH, "org.freedesktop.DBus.Peer.Ping")
+            out = self._run(
+                [
+                    "call",
+                    "--address",
+                    self._address,
+                    "--dest",
+                    "org.freedesktop.DBus",
+                    "--object-path",
+                    "/org/freedesktop/DBus",
+                    "--method",
+                    "org.freedesktop.DBus.GetNameOwner",
+                    BUS_NAME,
+                ]
+            )
+        except GDBusError as exc:
+            if "org.freedesktop.DBus.Error.NameHasNoOwner" in str(exc):
+                return False
+            raise
+        owner = _QUOTED.search(out)
+        if not owner or not owner[1].startswith(":"):
+            raise GDBusError("Invalid GetNameOwner reply")
+        self._destination = owner[1]
+        return True
+
+    def is_available(self) -> bool:
+        """Check registration without implicitly starting a GUI on an external bus."""
+        try:
+            return self.bind_existing_owner()
         except (GDBusError, OSError):
             return False
-        return True
 
     def list_actions(self, scope: str = "app", window_id: int = 1) -> list[str]:
         out = self._call(self._scope_path(scope, window_id), "org.gtk.Actions.List")

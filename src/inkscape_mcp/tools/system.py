@@ -219,7 +219,6 @@ Errors:
 """
 
 import asyncio
-import re
 import time
 from typing import Any
 
@@ -353,7 +352,7 @@ async def inkscape_system(
             }
 
             from .. import bus_manager, platform_support
-            from ..extension_bridge import bridge_status, needs_inkscape_restart
+            from ..extension_bridge import ECHO_ACTION, bridge_status
 
             try:
                 bridge = bridge_status()
@@ -384,33 +383,67 @@ async def inkscape_system(
             bridge["platform"] = platform_info
 
             # jeepney can block without a timeout; keep bus I/O off the event loop.
+            bridge.update(
+                daemon_available=None,
+                gui_registered=False,
+                document_available=False,
+                extension_available=False,
+                live=False,
+            )
+
             def _probe() -> dict[str, Any]:
+                state: dict[str, Any] = {}
                 if bus_manager.manages_bus():
                     from ..win_dbus_client import GDBusInkscapeDBus
 
                     gdbus = bus_manager.find_gdbus(executable)
                     if not gdbus:
-                        return {"live": False, "probe": "gdbus not found; existing managed bus cannot be probed"}
-                    if not bus_manager.ADDRESS_FILE.exists():
-                        return {"live": False, "probe": "no saved managed bus address; no bus was started"}
-                    address = bus_manager.ADDRESS_FILE.read_text(encoding="utf-8").strip()
-                    # Only explicit endpoints are safe: autolaunch addresses could start a daemon.
-                    if not re.fullmatch(r"(?:unix|tcp|nonce-tcp):[a-z_]+=[^,\s;=]+(?:,[a-z_]+=[^,\s;=]+)*", address):
-                        return {
-                            "live": False,
-                            "probe": "empty or invalid saved managed bus address; no bus was started",
-                        }
+                        return {"probe": "gdbus not found; existing managed bus cannot be probed"}
+                    external = bus_manager.external_session()
+                    state["bus_source"] = "DBUS_SESSION_BUS_ADDRESS" if external else "managed_cache"
+                    address = bus_manager.existing_address()
+                    if not address:
+                        reason = (
+                            "invalid saved managed bus address"
+                            if bus_manager.ADDRESS_FILE.exists()
+                            else "no saved managed bus address"
+                        )
+                        return dict(state, probe=reason + "; no bus was started")
+                    transport, options = address.split(":", 1)
+                    fields = dict(part.split("=", 1) for part in options.split(","))
+                    state.update(bus_transport=transport, bus_host=fields.get("host"), bus_port=fields.get("port"))
                     bus = GDBusInkscapeDBus(gdbus, address)
+                    try:
+                        registered = bus.bind_existing_owner()
+                    except Exception as exc:
+                        return dict(state, daemon_available=False, probe=f"Cannot probe {state['bus_source']}: {exc}")
+                    state["daemon_available"] = True
                 else:
                     from .live import _get_bus
 
                     bus = _get_bus(config)
-                if not bus.is_available():
-                    return {"live": False, "probe": "Inkscape is not available on the existing bus"}
+                    registered = bus.is_available()
+                if not registered:
+                    return dict(state, probe="Inkscape is not registered on the existing bus")
+                state.update(live=True, gui_registered=True)
+                problems = []
                 try:
-                    return {"live": True, "needs_restart": needs_inkscape_restart(bus)}
+                    ids = bus.list_documents()
+                    state.update(document_ids=ids, document_available=bool(ids))
+                    if not ids:
+                        problems.append("No document is open")
                 except Exception as exc:
-                    return {"live": True, "probe": f"restart check failed: {exc}"}
+                    problems.append(f"document probe failed: {exc}")
+                try:
+                    loaded = ECHO_ACTION in bus.list_actions("app")
+                    state.update(extension_available=loaded, needs_restart=bool(bridge.get("installed") and not loaded))
+                    if not loaded:
+                        problems.append("Extension bridge action is unavailable")
+                except Exception as exc:
+                    problems.append(f"extension probe failed: {exc}")
+                if problems:
+                    state["probe"] = "; ".join(problems)
+                return state
 
             try:
                 bridge.update(await asyncio.wait_for(asyncio.to_thread(_probe), timeout=10.0))
@@ -419,6 +452,13 @@ async def inkscape_system(
             except Exception as exc:
                 bridge.update(live=False, probe=f"probe failed: {exc}")
 
+            checks.update(
+                gui_registered=bridge["gui_registered"],
+                document_available=bridge["document_available"],
+                extension_available=bridge["extension_available"],
+            )
+            if bus_manager.manages_bus():
+                checks["daemon_available"] = bridge["daemon_available"] is True
             return SystemResult(
                 success=True,
                 operation="diagnostics",

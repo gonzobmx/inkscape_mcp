@@ -29,8 +29,8 @@ def diagnostic_env(monkeypatch):
     monkeypatch.setattr(platform_support, "python_preference_status", lambda: preference)
     metadata = {"installed": True, "version": "test-version", "install_dir": "/mock/extensions"}
     monkeypatch.setattr(extension_bridge, "bridge_status", lambda: metadata.copy())
-    restart = Mock(return_value=True)
-    monkeypatch.setattr(extension_bridge, "needs_inkscape_restart", restart)
+    monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
+    restart = Mock(return_value=[])
     address_file = Mock()
     address_file.exists.return_value = True
     address_file.read_text.return_value = "unix:path=/mock/bus,guid=123\n"
@@ -39,6 +39,9 @@ def diagnostic_env(monkeypatch):
     monkeypatch.setattr(bus_manager, "find_gdbus", find_gdbus)
     bus = Mock()
     bus.is_available.return_value = True
+    bus.bind_existing_owner.return_value = True
+    bus.list_documents.return_value = [1]
+    bus.list_actions = restart
     client = Mock(return_value=bus)
     monkeypatch.setattr(win_dbus_client, "GDBusInkscapeDBus", client)
     env = SimpleNamespace(
@@ -65,7 +68,7 @@ async def diagnostics(env):
 def assert_metadata(bridge, env):
     for key, value in env.metadata.items():
         assert bridge[key] == value
-    assert bridge["platform"]["profile_dir"] == "/mock/isolated-profile"
+    assert bridge["platform"]["profile_dir"] == str(Path("/mock/isolated-profile"))
     assert bridge["platform"]["python_preference"] == env.preference
 
 
@@ -83,7 +86,7 @@ async def test_existing_managed_bus_is_probed_without_launch(diagnostic_env, mon
     env.address_file.read_text.assert_called_once_with(encoding="utf-8")
     env.client.assert_called_once_with("/mock/gdbus", "unix:path=/mock/bus,guid=123")
     env.get_bus.assert_not_called()
-    env.restart.assert_called_once_with(env.bus)
+    env.restart.assert_called_once_with("app")
 
 
 @pytest.mark.parametrize(
@@ -120,7 +123,9 @@ async def test_invalid_addresses_are_not_probed(diagnostic_env, address):
 @pytest.mark.parametrize("failure", ["read", "construct", "probe"])
 async def test_probe_errors_preserve_details(diagnostic_env, failure):
     env = diagnostic_env
-    target = {"read": env.address_file.read_text, "construct": env.client, "probe": env.bus.is_available}[failure]
+    target = {"read": env.address_file.read_text, "construct": env.client, "probe": env.bus.bind_existing_owner}[
+        failure
+    ]
     target.side_effect = RuntimeError("probe unavailable")
     bridge = await diagnostics(env)
     assert bridge["live"] is False
@@ -131,7 +136,7 @@ async def test_probe_errors_preserve_details(diagnostic_env, failure):
 
 async def test_stale_bus_is_not_replaced(diagnostic_env):
     env = diagnostic_env
-    env.bus.is_available.return_value = False
+    env.bus.bind_existing_owner.return_value = False
     bridge = await diagnostics(env)
     assert bridge["live"] is False
     assert "existing bus" in bridge["probe"]
@@ -191,3 +196,52 @@ async def test_linux_uses_existing_get_bus(diagnostic_env, monkeypatch):
     env.find_gdbus.assert_not_called()
     env.address_file.exists.assert_not_called()
     env.client.assert_not_called()
+
+
+async def test_external_diagnostics(diagnostic_env, monkeypatch):
+    env = diagnostic_env
+    monkeypatch.setattr(bus_manager, "is_windows", lambda: True)
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "tcp:host=localhost,port=1,family=ipv4")
+    env.bus.list_documents.return_value = []
+    env.bus.list_actions.return_value = [extension_bridge.ECHO_ACTION]
+    bridge = await diagnostics(env)
+    assert bridge["bus_host"] == "127.0.0.1"
+    assert bridge["daemon_available"] and bridge["gui_registered"]
+    assert not bridge["document_available"] and bridge["extension_available"]
+    env.address_file.exists.assert_not_called()
+    env.address_file.write_text.assert_not_called()
+    env.bus.bind_existing_owner.return_value = False
+    bridge = await diagnostics(env)
+    assert bridge["daemon_available"] and not bridge["gui_registered"]
+    env.bus.bind_existing_owner.side_effect = RuntimeError("refused")
+    bridge = await diagnostics(env)
+    assert not bridge["daemon_available"] and "DBUS_SESSION_BUS_ADDRESS" in bridge["probe"]
+
+
+async def test_ping_does_not_create_session(monkeypatch):
+    monkeypatch.setattr(bus_manager, "manages_bus", lambda: True)
+    monkeypatch.setattr(bus_manager, "find_gdbus", lambda exe: "gdbus")
+    monkeypatch.setattr(bus_manager, "existing_address", lambda: None)
+    launch = Mock(side_effect=AssertionError)
+    monkeypatch.setattr(bus_manager, "ensure_bus", launch)
+    monkeypatch.setattr(bus_manager, "ensure_inkscape", launch)
+    result = await live.inkscape_live("ping", config=SimpleNamespace(inkscape_executable="inkscape.exe"))
+    assert not result["success"] and "No valid saved" in result["message"]
+    launch.assert_not_called()
+
+
+def test_owner_lookup_does_not_activate_service(monkeypatch):
+    bus = win_dbus_client.GDBusInkscapeDBus("gdbus", "address")
+    run = Mock(
+        side_effect=[
+            win_dbus_client.GDBusError("org.freedesktop.DBus.Error.NameHasNoOwner"),
+            "(':1.2',)",
+            "(['undo'],)",
+        ]
+    )
+    monkeypatch.setattr(bus, "_run", run)
+    assert not bus.is_available()
+    assert bus.bind_existing_owner()
+    assert bus.list_actions() == ["undo"]
+    assert run.call_args_list[0].args[0][4] == "org.freedesktop.DBus"
+    assert run.call_args.args[0][4] == ":1.2"

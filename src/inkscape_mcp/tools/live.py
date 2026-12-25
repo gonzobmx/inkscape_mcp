@@ -252,7 +252,7 @@ def _resolve_inkscape_exe(config: Any) -> str:
     return exe
 
 
-def _get_bus(config: Any = None) -> Any:
+def _get_bus(config: Any = None, *, probe_only: bool = False) -> Any:
     """Return the platform-appropriate live bridge.
 
     Windows and macOS have no autostarted D-Bus session bus. There we ensure a managed
@@ -272,7 +272,9 @@ def _get_bus(config: Any = None) -> Any:
                 else "gdbus.exe not found (expected next to inkscape.exe or on PATH)"
             )
             raise RuntimeError(hint)
-        address = bus_manager.ensure_bus(gdbus)
+        address = bus_manager.existing_address() if probe_only else bus_manager.ensure_bus(gdbus)
+        if not address:
+            raise bus_manager.BusError("No valid saved D-Bus session. No daemon or GUI was launched.")
         return GDBusInkscapeDBus(gdbus, address)
     if _BUS is None:
         _BUS = InkscapeDBus()
@@ -414,7 +416,15 @@ def _svg_is_complete(path: Path) -> bool:
 
 
 def _op_ping(bus: InkscapeDBus, operation: str, start: float) -> dict[str, Any]:
-    if not bus.is_available():
+    if isinstance(bus, GDBusInkscapeDBus):
+        try:
+            registered = bus.bind_existing_owner()
+        except (RuntimeError, OSError) as exc:
+            source = "DBUS_SESSION_BUS_ADDRESS" if bus_manager.external_session() else "saved D-Bus address"
+            raise bus_manager.BusError(f"Cannot probe {source}: {exc}") from exc
+    else:
+        registered = bus.is_available()
+    if not registered:
         return _result(
             operation,
             False,
@@ -911,7 +921,7 @@ async def _op_list_actions(
         try:
             document_ids = set(bus.list_actions("document", _resolve_document_id(bus)))
         except Exception:
-            pass
+            log.debug("Document actions unavailable", exc_info=True)
     document_names = sorted(document_ids - set(app_names) - set(window_names))
 
     def _annotate(names: list[str]) -> list[dict[str, str]]:
@@ -1626,7 +1636,9 @@ async def inkscape_live(
             start=start,
         )
     try:
-        bus = _get_bus(config)
+        bus = (
+            _get_bus(config, probe_only=True) if operation == "ping" and bus_manager.manages_bus() else _get_bus(config)
+        )
     except Exception as exc:
         return _result(
             operation,
