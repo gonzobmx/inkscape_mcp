@@ -48,6 +48,14 @@ class GDBusInkscapeDBus:
 
     # ---- low-level gdbus invocation -------------------------------------------------
 
+    @property
+    def address(self) -> str:
+        return self._address
+
+    @property
+    def gdbus_path(self) -> str:
+        return self._gdbus
+
     def _run(self, args: list[str]) -> str:
         """Run ``gdbus <args>`` and return stdout. Raise GDBusError on failure."""
         cmd = [self._gdbus, *args]

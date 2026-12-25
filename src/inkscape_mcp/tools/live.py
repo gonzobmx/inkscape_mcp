@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import locale
+import logging
 import os
 import shutil
 import time
@@ -30,6 +32,8 @@ class LiveResult(BaseModel):
     execution_time_ms: float
     error: str = ""
 
+
+log = logging.getLogger(__name__)
 
 _BUS: InkscapeDBus | None = None
 
@@ -275,20 +279,9 @@ def _get_bus(config: Any = None) -> Any:
     return _BUS
 
 
-def _auto_launch_inkscape(config: Any, open_path: str | None = None) -> bool:
-    """Managed-platform auto-launch: ensure a bus + a running Inkscape under it.
-
-    ``open_path`` is the document a fresh launch opens instead of the default canvas."""
-    inkscape_exe = _resolve_inkscape_exe(config)
-    gdbus = bus_manager.find_gdbus(inkscape_exe)
-    if not gdbus:
-        raise RuntimeError(
-            "gdbus not found. Install GLib ('brew install glib') or set INKSCAPE_MCP_GDBUS."
-            if bus_manager.is_macos()
-            else "gdbus.exe not found (expected next to inkscape.exe or on PATH)"
-        )
-    address = bus_manager.ensure_bus(gdbus)
-    return bus_manager.ensure_inkscape(gdbus, address, inkscape_exe, open_path=open_path)
+def _auto_launch_inkscape(config: Any, bus: GDBusInkscapeDBus, open_path: str | None = None) -> bool:
+    """Launch on the exact endpoint selected for this request."""
+    return bus_manager.ensure_inkscape(bus.gdbus_path, bus.address, _resolve_inkscape_exe(config), open_path=open_path)
 
 
 def _result(
@@ -826,6 +819,8 @@ async def _op_apply_action(
 
 
 _ACTION_DESCRIPTIONS: dict[str, str] | None = None
+_CATALOG_EXPIRES = 0.0
+_CATALOG_BINARY = ""
 
 
 def _load_action_descriptions(cli_executable: str = "inkscape") -> dict[str, str]:
@@ -838,8 +833,8 @@ def _load_action_descriptions(cli_executable: str = "inkscape") -> dict[str, str
     """
     import subprocess  # local import; only needed on first call
 
-    global _ACTION_DESCRIPTIONS
-    if _ACTION_DESCRIPTIONS is not None:
+    global _ACTION_DESCRIPTIONS, _CATALOG_EXPIRES, _CATALOG_BINARY
+    if _ACTION_DESCRIPTIONS is not None and _CATALOG_BINARY == cli_executable and time.monotonic() < _CATALOG_EXPIRES:
         return _ACTION_DESCRIPTIONS
 
     result: dict[str, str] = {}
@@ -853,23 +848,38 @@ def _load_action_descriptions(cli_executable: str = "inkscape") -> dict[str, str
             [cli_executable, "--action-list"],
             capture_output=True,
             timeout=10,
-            text=True,
             check=False,
             env=env,
         )
-    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
-        _ACTION_DESCRIPTIONS = result
-        return result
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        log.warning("Action descriptions unavailable: %s", exc)
+        return {}
+    raw = completed.stdout
+    if completed.returncode or not raw:
+        log.warning("No action catalog (exit %s)", completed.returncode)
+        return {}
+    try:
+        output = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        # Windows Inkscape can use the ANSI code page even with PYTHONUTF8=1.
+        encoding = locale.getencoding() if platform_support.is_windows() else "utf-8"
+        output = raw.decode(encoding, errors="replace")
 
-    # Format: "name<padding>:  description"
-    for line in completed.stdout.splitlines():
+    # A truncated CLI result may still exit successfully. Use valid rows for
+    # this call only and periodically refresh even cleanly terminated output.
+    complete = output.endswith("\n") and "\ufffd" not in output
+    for line in output.splitlines():
         if ":  " not in line:
+            complete = False
             continue
         name, _, desc = line.partition(":  ")
         name = name.strip()
         if name:
             result[name] = desc.strip()
-    _ACTION_DESCRIPTIONS = result
+    if complete and len(result) > 1:
+        _ACTION_DESCRIPTIONS = result
+        _CATALOG_BINARY = cli_executable
+        _CATALOG_EXPIRES = time.monotonic() + 300
     return result
 
 
@@ -895,10 +905,13 @@ async def _op_list_actions(
     app_names = sorted(bus.list_actions("app"))
     window_names = sorted(bus.list_actions("window", window_id))
     # Most document actions duplicate app ones; list only those reachable nowhere else.
-    try:
-        document_ids = set(bus.list_actions("document", _resolve_document_id(bus)))
-    except Exception:
-        document_ids = set()
+    # The gdbus client maps window and document to the same object.
+    document_ids: set[str] = set()
+    if not isinstance(bus, GDBusInkscapeDBus):
+        try:
+            document_ids = set(bus.list_actions("document", _resolve_document_id(bus)))
+        except Exception:
+            pass
     document_names = sorted(document_ids - set(app_names) - set(window_names))
 
     def _annotate(names: list[str]) -> list[dict[str, str]]:
@@ -1635,11 +1648,17 @@ async def inkscape_live(
     # open_file into a cold Inkscape launches it with that file, so the session holds one
     # document rather than the default canvas plus the file (which blocks auto-save).
     launched_with = ""
-    if bus_manager.manages_bus() and not bus.is_available():
+    available = bus.is_available()
+    if bus_manager.manages_bus() and not available:
+        if bus_manager.external_session():
+            error = "No Inkscape GUI registered on DBUS_SESSION_BUS_ADDRESS. Start Inkscape on that external bus."
+            return _result(operation, False, error, error=error, start=start)
         cold_open = operation == "open_file" and os.path.isabs(target) and os.path.isfile(target)
         pid_before = bus_manager.launched_pid()
         try:
-            _auto_launch_inkscape(config, open_path=target if cold_open else None)
+            available = _auto_launch_inkscape(config, bus, open_path=target if cold_open else None)
+            if not available:
+                raise bus_manager.BusError("Timed out waiting for an Inkscape document on the selected bus")
             if cold_open and bus_manager.launched_pid() != pid_before:
                 launched_with = target
         except Exception as exc:
@@ -1651,7 +1670,7 @@ async def inkscape_live(
                 start=start,
             )
 
-    if not bus.is_available():
+    if not available:
         return _result(
             operation,
             False,

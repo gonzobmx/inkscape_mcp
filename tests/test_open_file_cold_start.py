@@ -29,7 +29,8 @@ def _setup(monkeypatch, *, available: bool, relaunch: bool = True):
     bus.list_windows.return_value = [1]
     launches: list = []
 
-    def auto_launch(config, open_path=None):
+    def auto_launch(config, selected_bus, open_path=None):
+        assert selected_bus is bus
         launches.append(open_path)
         state["up"] = True
         if relaunch:

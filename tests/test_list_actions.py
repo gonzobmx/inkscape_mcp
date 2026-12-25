@@ -40,7 +40,8 @@ def mock_action_list(monkeypatch):
 
     def fake_run(argv, **kwargs):
         completed = MagicMock()
-        completed.stdout = _FAKE_ACTION_LIST_OUTPUT
+        completed.returncode = 0
+        completed.stdout = _FAKE_ACTION_LIST_OUTPUT.encode()
         return completed
 
     monkeypatch.setattr(subprocess, "run", fake_run)
@@ -90,7 +91,8 @@ def test_load_action_descriptions_is_cached(monkeypatch):
     def fake_run(*a, **kw):
         calls["n"] += 1
         completed = MagicMock()
-        completed.stdout = "abc :  hi\n"
+        completed.returncode = 0
+        completed.stdout = b"abc :  hi\ndef :  hello\n"
         return completed
 
     monkeypatch.setattr(subprocess, "run", fake_run)
@@ -159,3 +161,34 @@ async def test_list_actions_unannotated_when_inkscape_unavailable(monkeypatch):
     res = await live._op_list_actions(bus, "list_actions", 1, "", time.perf_counter())
     assert res["success"] is True
     assert res["data"]["app"][0] == {"name": "layer-new", "description": ""}
+
+
+@pytest.mark.parametrize(
+    "raw,code", [(None, 0), (b"", 0), (b"a:  1\nb:  2\n", 1), (b"a:  1\n", 0), (b"a:  1\nb:  2", 0)]
+)
+def test_retry_incomplete_catalog(monkeypatch, raw, code):
+    run = MagicMock(
+        side_effect=[
+            subprocess.CompletedProcess([], code, stdout=raw),
+            subprocess.CompletedProcess([], 0, stdout=b"ok:  fine\nsecond:  works\n"),
+        ]
+    )
+    monkeypatch.setattr(subprocess, "run", run)
+    live._load_action_descriptions()
+    assert live._load_action_descriptions()["ok"] == "fine"
+    assert not run.call_args.kwargs.get("text")
+
+
+@pytest.mark.parametrize("symbol", [b"\xb0", b"\xc2\xb0"])
+def test_windows_catalog_encoding(monkeypatch, symbol):
+    monkeypatch.setattr(live.platform_support, "is_windows", lambda: True)
+    monkeypatch.setattr(live.locale, "getencoding", lambda: "cp1252")
+    result = subprocess.CompletedProcess([], 0, stdout=b"rotate:  90" + symbol + b"\n")
+    monkeypatch.setattr(subprocess, "run", MagicMock(return_value=result))
+    assert live._load_action_descriptions()["rotate"] == "90\u00b0"
+
+
+async def test_live_names_survive_missing_catalog(monkeypatch):
+    monkeypatch.setattr(subprocess, "run", MagicMock(return_value=subprocess.CompletedProcess([], 1)))
+    result = await live._op_list_actions(_make_bus(["undo"], []), "list_actions", 1, "undo", time.perf_counter())
+    assert result["data"]["app"] == [{"name": "undo", "description": ""}]
